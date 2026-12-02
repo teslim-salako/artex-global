@@ -10,6 +10,7 @@ package agent
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -77,6 +78,12 @@ type Config struct {
 	// Retry 是该配置解析后的重试参数(profile 覆盖 → 全局策略 → 内置默认,由
 	// server 侧解析)。三层的含义见 RetryConfig;零值 = 完全沿用内置默认。
 	Retry RetryConfig
+	// ExtraBody, when non-nil, is deep-merged into every outgoing LLM request
+	// body before it is sent. Used to inject provider extension fields such as
+	// {"google":{"labels":{"app":"security-scan","env":"production"}}} for
+	// Vertex AI billing attribution. Existing body fields are preserved; nested
+	// maps are merged recursively rather than overwritten.
+	ExtraBody map[string]any
 }
 
 // RetryConfig 是随一个 LLM 配置走的重试参数。每层的「次数」统一语义:
@@ -254,7 +261,7 @@ func (c Config) Provider() string {
 // limiter lives on the single provider instance — so planner + all workers +
 // main agent (which share this provider) are bounded by one shared rate limit.
 func (c Config) NewProvider() (llm.Provider, error) {
-	client, err := quotaAwareHTTPClient(c.Proxy, c.SessionHeaderKey)
+	client, err := quotaAwareHTTPClient(c.Proxy, c.SessionHeaderKey, c.ExtraBody)
 	if err != nil {
 		return nil, err
 	}
@@ -333,6 +340,9 @@ type quotaAwareTransport struct {
 	// carries; its value is the session id read from the request context. Empty
 	// disables it. See Config.SessionHeaderKey.
 	sessionHeaderKey string
+	// extraBody, when non-nil, is deep-merged into every outgoing POST request
+	// body before it reaches the provider. See Config.ExtraBody.
+	extraBody map[string]any
 }
 
 func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -343,6 +353,40 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 	if t.sessionHeaderKey != "" {
 		if sid := transcript.SessionIDFrom(req.Context()); sid != "" {
 			req.Header.Set(t.sessionHeaderKey, sid)
+		}
+	}
+	// Inject extra body fields (e.g. Vertex AI billing labels) before the request
+	// leaves. Only POST requests with a JSON body are modified; all other requests
+	// pass through unchanged. GetBody is rebuilt so norma's retry logic can
+	// re-read the body after it has been consumed.
+	if len(t.extraBody) > 0 && req.Method == http.MethodPost && req.Body != nil {
+		if raw, err := io.ReadAll(req.Body); err == nil {
+			_ = req.Body.Close()
+			var m map[string]any
+			if json.Unmarshal(raw, &m) == nil {
+				deepMergeBody(m, t.extraBody)
+				if nb, err := json.Marshal(m); err == nil {
+					req.Body = io.NopCloser(bytes.NewReader(nb))
+					req.ContentLength = int64(len(nb))
+					req.GetBody = func() (io.ReadCloser, error) {
+						return io.NopCloser(bytes.NewReader(nb)), nil
+					}
+				} else {
+					// marshal failed: restore original body unchanged
+					req.Body = io.NopCloser(bytes.NewReader(raw))
+					req.ContentLength = int64(len(raw))
+					req.GetBody = func() (io.ReadCloser, error) {
+						return io.NopCloser(bytes.NewReader(raw)), nil
+					}
+				}
+			} else {
+				// not JSON: restore original body unchanged
+				req.Body = io.NopCloser(bytes.NewReader(raw))
+				req.ContentLength = int64(len(raw))
+				req.GetBody = func() (io.ReadCloser, error) {
+					return io.NopCloser(bytes.NewReader(raw)), nil
+				}
+			}
 		}
 	}
 	// When LLM recording is on, the Recorder puts a Capture on the context so the
@@ -378,6 +422,20 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 	return resp, nil
 }
 
+// deepMergeBody merges src into dst recursively. Nested map[string]any values
+// are merged rather than overwritten; all other types replace the dst value.
+func deepMergeBody(dst, src map[string]any) {
+	for k, sv := range src {
+		if sm, ok := sv.(map[string]any); ok {
+			if dm, ok := dst[k].(map[string]any); ok {
+				deepMergeBody(dm, sm)
+				continue
+			}
+		}
+		dst[k] = sv
+	}
+}
+
 // requestBodySnapshot copies an outgoing request body without consuming it.
 // norma builds every model request from a *bytes.Reader, so net/http populates
 // GetBody and the copy has no effect on what gets sent.
@@ -397,7 +455,7 @@ func requestBodySnapshot(req *http.Request) string {
 	return string(b)
 }
 
-func quotaAwareHTTPClient(proxy, sessionHeaderKey string) (*http.Client, error) {
+func quotaAwareHTTPClient(proxy, sessionHeaderKey string, extraBody map[string]any) (*http.Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	proxy = strings.TrimSpace(proxy)
 	if proxy == "" {
@@ -416,7 +474,7 @@ func quotaAwareHTTPClient(proxy, sessionHeaderKey string) (*http.Client, error) 
 		}
 		transport.Proxy = http.ProxyURL(proxyURL)
 	}
-	return &http.Client{Transport: quotaAwareTransport{base: transport, sessionHeaderKey: strings.TrimSpace(sessionHeaderKey)}}, nil
+	return &http.Client{Transport: quotaAwareTransport{base: transport, sessionHeaderKey: strings.TrimSpace(sessionHeaderKey), extraBody: extraBody}}, nil
 }
 
 // logTestConnection prints the raw HTTP status code(s) and response body of a
