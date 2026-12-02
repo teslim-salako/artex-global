@@ -422,6 +422,24 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 	return resp, nil
 }
 
+// ConfigEqual reports whether two Configs are semantically equal. It compares
+// all scalar fields directly and falls back to JSON for ExtraBody (which is a
+// map and therefore not == comparable in Go).
+func ConfigEqual(a, b Config) bool {
+	if a.Format != b.Format || a.BaseURL != b.BaseURL || a.APIKey != b.APIKey ||
+		a.Model != b.Model || a.Proxy != b.Proxy ||
+		a.RatePerSecond != b.RatePerSecond || a.RatePerMinute != b.RatePerMinute ||
+		a.ContextWindowK != b.ContextWindowK || a.ThinkingType != b.ThinkingType ||
+		a.ReasoningEffort != b.ReasoningEffort || a.Stream != b.Stream ||
+		a.MaxTokens != b.MaxTokens || a.MaxTokensField != b.MaxTokensField ||
+		a.SessionHeaderKey != b.SessionHeaderKey || a.Retry != b.Retry {
+		return false
+	}
+	aj, _ := json.Marshal(a.ExtraBody)
+	bj, _ := json.Marshal(b.ExtraBody)
+	return string(aj) == string(bj)
+}
+
 // deepMergeBody merges src into dst recursively. Nested map[string]any values
 // are merged rather than overwritten; all other types replace the dst value.
 func deepMergeBody(dst, src map[string]any) {
